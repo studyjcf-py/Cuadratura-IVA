@@ -1,59 +1,73 @@
 import hashlib
 import hmac
 import io
-import os
 import pandas as pd
 import streamlit as st
 
 ARCHIVO_SALIDA = "Cruce_Compras_Resultado.xlsx"
+PBKDF2_ITERATIONS = 100_000
 
 
-def _hash_password(password: str, salt: str) -> str:
-    return hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000
-    ).hex()
+def _obtener_cfg_usuario(usuario: str):
+    auth_cfg = st.secrets.get("auth")
+    if auth_cfg is None or not hasattr(auth_cfg, "get"):
+        return None
+    users_cfg = auth_cfg.get("users")
+    if users_cfg is None or not hasattr(users_cfg, "get"):
+        return None
+    cfg = users_cfg.get(usuario)
+    return cfg if hasattr(cfg, "get") else None
 
 
 def verificar_credenciales(usuario: str, password: str) -> bool:
-    usuarios = st.secrets.get("auth", {}).get("users", {})
-    if usuarios and usuario in usuarios:
-        cfg = usuarios[usuario]
-        expected_hash = cfg.get("password_hash", "")
-        salt = cfg.get("salt", "")
-        if expected_hash and salt:
-            actual_hash = _hash_password(password, salt)
-            return hmac.compare_digest(actual_hash, expected_hash)
+    usuario = (usuario or "").strip()
+    if not usuario or not password:
+        return False
 
-    # Respaldo local en desarrollo (si no configuraste secrets.toml)
-    env_user = os.getenv("APP_USER")
-    env_pass = os.getenv("APP_PASSWORD")
-    if env_user and env_pass:
-        return hmac.compare_digest(usuario, env_user) and hmac.compare_digest(
-            password, env_pass
-        )
-    return False
+    cfg = _obtener_cfg_usuario(usuario)
+    if cfg is None:
+        return False
+
+    salt_hex = str(cfg.get("salt", "")).strip()
+    expected_hash = str(cfg.get("password_hash", "")).strip().lower()
+    if not salt_hex or not expected_hash:
+        return False
+
+    try:
+        salt_bytes = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+
+    computed_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt_bytes,
+        PBKDF2_ITERATIONS,
+    ).hex()
+
+    return hmac.compare_digest(computed_hash, expected_hash)
 
 
 def pantalla_login() -> bool:
     if st.session_state.get("autenticado"):
         return True
 
-    st.set_page_config(page_title="Acceso - Cruce Compras", layout="centered")
     st.title("Iniciar sesión")
     st.caption("Cruce de Libro de Compras (SII vs Sistema Contable)")
 
-    with st.form("login_form"):
-        usuario = st.text_input("Usuario").strip()
+    with st.form("form_login"):
+        usuario = st.text_input("Usuario")
         password = st.text_input("Contraseña", type="password")
         entrar = st.form_submit_button("Entrar")
 
     if entrar:
         if verificar_credenciales(usuario, password):
             st.session_state["autenticado"] = True
-            st.session_state["usuario"] = usuario
+            st.session_state["usuario"] = usuario.strip()
             st.rerun()
         else:
             st.error("Usuario o contraseña incorrectos.")
+
     return False
 
 
@@ -212,17 +226,13 @@ def generar_excel_multichoja(detalle_df, diferencias_df):
 
 
 def main():
+    st.set_page_config(page_title="Cruce Libro de Compras", layout="wide")
+
     if not pantalla_login():
         return
 
-    st.set_page_config(page_title="Cruce Libro de Compras", layout="wide")
-    top_izq, top_der = st.columns([5, 1])
-    top_izq.title("Cruce de Libro de Compras (SII vs Sistema Contable)")
-    if top_der.button("Cerrar sesión"):
-        st.session_state.clear()
-        st.rerun()
-
-    st.caption(f"Sesión iniciada como: {st.session_state.get('usuario', '')}")
+    st.title("Cruce de Libro de Compras (SII vs Sistema Contable)")
+    st.caption("Sube ambos archivos desde cualquier carpeta de tu equipo.")
 
     col1, col2 = st.columns(2)
     sii_upload = col1.file_uploader("1. Subir CSV del SII", type=["csv"])
@@ -245,7 +255,8 @@ def main():
     diferencias = cruce[cruce["Estado_Cruce"] != "OK - CUADRADO"].copy()
 
     st.subheader("Resumen")
-    st.dataframe(cruce["Estado_Cruce"].value_counts().rename("Cantidad"))
+    resumen = cruce["Estado_Cruce"].value_counts().rename("Cantidad")
+    st.dataframe(resumen)
 
     estados_disponibles = ["Todos"] + sorted(cruce["Estado_Cruce"].unique().tolist())
     filtro = st.selectbox("Filtrar por estado", estados_disponibles)
