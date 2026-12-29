@@ -19,6 +19,7 @@ ENCABEZADOS_SECCION_VENTAS = {
     "NOTA DE DEBITO ELECTRONICA",
     "BOLETA ELECTRONICA",
     "BOLETA EXENTA ELECTRONICA",
+    "BOLETA DE HONORARIOS ELECTRONICA",
 }
 
 
@@ -124,23 +125,29 @@ def mapear_tipo_doc(texto):
         return ""
     if t in {"33", "34", "39", "41", "43", "46", "56", "61"}:
         return t
+
+    # Orden estricto: evitar que BOLETA o CREDITO caigan en LIQUIDACION/FACTURA
+    if "BOLETA" in t:
+        if "41" in t or "EXENTA" in t:
+            return "41"
+        return "39"
+    if "61" in t or "CREDITO" in t or "NCE" in t or t.startswith("N C") or "NC " in t:
+        return "61"
+    if "56" in t or "DEBITO" in t or "NDE" in t or t.startswith("N D") or "ND " in t:
+        return "56"
     if "43" in t or "LIQUIDACION" in t or "LIQ " in t:
         return "43"
     if "46" in t or ("COMPRA" in t and ("FACTURA" in t or "FACT" in t)):
         return "46"
-    if "61" in t or "CREDITO" in t or "NCE" in t or t.startswith("N C"):
-        return "61"
-    if "56" in t or "DEBITO" in t or "NDE" in t or t.startswith("N D"):
-        return "56"
-    if "41" in t or ("BOLETA" in t and "EXENTA" in t):
-        return "41"
-    if "39" in t or "BOLETA" in t:
-        return "39"
     if "34" in t or "EXENTA" in t:
         return "34"
     if "33" in t or "ELEC" in t or "FACTURA" in t or "FACT" in t:
         return "33"
     return t
+
+
+def es_codigo_boleta(codigo: str) -> bool:
+    return str(codigo).strip() in {"39", "41"}
 
 
 def leer_csv_sii(archivo_subido):
@@ -242,9 +249,10 @@ def _parsear_erp_ventas(df_xls_raw):
         col0 = "" if pd.isna(row.get(0)) else str(row.get(0)).strip()
         col0_norm = _normalizar_texto(col0)
 
-        if col0_norm in ENCABEZADOS_SECCION_VENTAS:
-            seccion_actual = col0
-            continue
+        if col0_norm in ENCABEZADOS_SECCION_VENTAS or "BOLETA" in col0_norm:
+            if col0_norm and not col0_norm.startswith("SUBTOTAL"):
+                seccion_actual = col0
+                continue
 
         if col0_norm in {"SUBTOTALES", "TOTALES", "FECHA", ""}:
             continue
@@ -307,6 +315,10 @@ def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_li
     df_sii["RUT_Limpio"] = df_sii[col_rut_sii].apply(limpiar_rut)
     df_sii["Folio_Limpio"] = df_sii[col_folio].apply(limpiar_folio)
     df_sii["Tipo_Doc_Limpio"] = df_sii[col_tipo].apply(mapear_tipo_doc)
+
+    # Excluir boletas del cruce detallado SII (no vienen en el RCV detallado)
+    df_sii = df_sii[~df_sii["Tipo_Doc_Limpio"].apply(es_codigo_boleta)].copy()
+
     df_sii["Llave"] = (
         df_sii["RUT_Limpio"] + "_" + df_sii["Tipo_Doc_Limpio"] + "_" + df_sii["Folio_Limpio"]
     )
@@ -342,8 +354,18 @@ def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_li
         raise ValueError("No se detectaron filas de documentos en la planilla ERP.")
 
     df_erp["Tipo_Doc_Limpio"] = df_erp["Tipo_Doc_Texto"].apply(mapear_tipo_doc)
-    df_erp["Llave"] = (
-        df_erp["RUT_ERP"] + "_" + df_erp["Tipo_Doc_Limpio"] + "_" + df_erp["Folio_ERP"]
+
+    # Separar boletas del ERP a su propia hoja (3.ª hoja)
+    es_boleta_erp = df_erp["Tipo_Doc_Limpio"].apply(es_codigo_boleta)
+    boletas_df = df_erp[es_boleta_erp].copy()
+    df_erp_cruce = df_erp[~es_boleta_erp].copy()
+
+    df_erp_cruce["Llave"] = (
+        df_erp_cruce["RUT_ERP"]
+        + "_"
+        + df_erp_cruce["Tipo_Doc_Limpio"]
+        + "_"
+        + df_erp_cruce["Folio_ERP"]
     )
 
     cols_sii = ["Llave", "Tipo_Doc_Limpio", col_tipo, col_rut_sii]
@@ -359,7 +381,7 @@ def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_li
 
     cruce = pd.merge(
         sii_corto,
-        df_erp[[
+        df_erp_cruce[[
             "Llave", "Tipo_Doc_Limpio", "Correlativo", "Tipo_Doc_Texto",
             "RUT_ERP", "Contraparte_ERP", "Folio_ERP",
             "Exento_ERP", "Neto_ERP", "IVA_ERP", "Total_ERP",
@@ -373,6 +395,7 @@ def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_li
     cruce["Total_SII"] = cruce["Total_SII"].fillna(0)
     cruce["Total_ERP"] = cruce["Total_ERP"].fillna(0)
 
+    # Normalizar signo de Notas de Crédito (61) para cuadrar negativo ERP vs positivo SII
     es_nc = cruce["Codigo_SII"] == "61"
     monto_sii_cmp = cruce["Total_SII"].where(~es_nc, cruce["Total_SII"].abs())
     monto_erp_cmp = cruce["Total_ERP"].where(~es_nc, cruce["Total_ERP"].abs())
@@ -388,14 +411,17 @@ def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_li
         return "OK - CUADRADO"
 
     cruce["Estado_Cruce"] = cruce.apply(estado, axis=1)
-    return cruce.drop(columns=["_merge", "Llave", "Tipo_Doc_SII", "Tipo_Doc_ERP"])
+    detalle_df = cruce.drop(columns=["_merge", "Llave", "Tipo_Doc_SII", "Tipo_Doc_ERP"])
+    boletas_df = boletas_df.drop(columns=["Tipo_Doc_Limpio"], errors="ignore")
+    return detalle_df, boletas_df
 
 
-def generar_excel_multichoja(detalle_df, diferencias_df):
+def generar_excel_multichoja(detalle_df, diferencias_df, boletas_df):
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         detalle_df.to_excel(writer, index=False, sheet_name="Detalle_General")
         diferencias_df.to_excel(writer, index=False, sheet_name="Diferencias_y_Faltantes")
+        boletas_df.to_excel(writer, index=False, sheet_name="Boletas_ERP")
     return buffer.getvalue()
 
 
@@ -425,7 +451,7 @@ def main():
         return
 
     try:
-        cruce = ejecutar_cruce(
+        cruce, boletas_df = ejecutar_cruce(
             sii_upload, excel_upload, modo=modo, incluir_comision_liq=incluir_comision_liq
         )
     except Exception as exc:
@@ -436,23 +462,29 @@ def main():
     diferencias = cruce[cruce["Estado_Cruce"] != "OK - CUADRADO"].copy()
 
     st.subheader("Resumen")
-    st.dataframe(cruce["Estado_Cruce"].value_counts().rename("Cantidad"))
+    c1, c2 = st.columns(2)
+    c1.dataframe(cruce["Estado_Cruce"].value_counts().rename("Cantidad"))
+    c2.metric("Boletas separadas a 3.ª hoja (ERP)", len(boletas_df))
 
-    estados_disponibles = ["Todos"] + sorted(cruce["Estado_Cruce"].unique().tolist())
-    filtro = st.selectbox("Filtrar por estado", estados_disponibles)
-    tabla_mostrada = (
-        cruce if filtro == "Todos" else cruce[cruce["Estado_Cruce"] == filtro]
-    )
+    tab1, tab2 = st.tabs(["Detalle del cruce", "Boletas (3.ª hoja)"])
 
-    st.subheader("Detalle del cruce")
-    st.dataframe(tabla_mostrada, use_container_width=True)
+    with tab1:
+        estados_disponibles = ["Todos"] + sorted(cruce["Estado_Cruce"].unique().tolist())
+        filtro = st.selectbox("Filtrar por estado", estados_disponibles)
+        tabla_mostrada = (
+            cruce if filtro == "Todos" else cruce[cruce["Estado_Cruce"] == filtro]
+        )
+        st.dataframe(tabla_mostrada, use_container_width=True)
+
+    with tab2:
+        st.dataframe(boletas_df, use_container_width=True)
 
     archivo_salida = (
         ARCHIVO_SALIDA_VENTAS if modo == "ventas" else ARCHIVO_SALIDA_COMPRAS
     )
     st.download_button(
-        label="Descargar Excel (Detalle + Diferencias)",
-        data=generar_excel_multichoja(cruce, diferencias),
+        label="Descargar Excel (Detalle + Diferencias + Boletas)",
+        data=generar_excel_multichoja(cruce, diferencias, boletas_df),
         file_name=archivo_salida,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
