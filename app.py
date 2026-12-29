@@ -1,3 +1,16 @@
+import hashlib
+import hmac
+import io
+import traceback
+import pandas as pd
+import streamlit as st
+
+st.set_page_config(page_title="Cruce Libros SII vs ERP", layout="wide")
+
+ARCHIVO_SALIDA_COMPRAS = "Cruce_Compras_Resultado.xlsx"
+ARCHIVO_SALIDA_VENTAS = "Cruce_Ventas_Resultado.xlsx"
+PBKDF2_ITERATIONS = 100_000
+
 ENCABEZADOS_SECCION_VENTAS = {
     "FACTURA ELECTRONICA DE VENTAS",
     "FACTURA NO AFECTA O EXENTA ELECTRONICA",
@@ -12,7 +25,134 @@ ENCABEZADOS_SECCION_VENTAS = {
     "BOLETA ELECTRONICA DE VENTAS",
     "BOLETA EXENTA ELECTRONICA",
     "BOLETA EXENTA ELECTRONICA DE VENTAS",
+    "BOLETA DE HONORARIOS ELECTRONICA",
 }
+
+
+def _obtener_cfg_usuario(usuario: str):
+    try:
+        auth_cfg = st.secrets.get("auth")
+    except Exception:
+        return None
+    if auth_cfg is None or not hasattr(auth_cfg, "get"):
+        return None
+    users_cfg = auth_cfg.get("users")
+    if users_cfg is None or not hasattr(users_cfg, "get"):
+        return None
+    cfg = users_cfg.get(usuario)
+    return cfg if hasattr(cfg, "get") else None
+
+
+def verificar_credenciales(usuario: str, password: str) -> bool:
+    usuario = (usuario or "").strip()
+    if not usuario or not password:
+        return False
+
+    cfg = _obtener_cfg_usuario(usuario)
+    if cfg is None:
+        return False
+
+    salt_hex = str(cfg.get("salt", "")).strip()
+    expected_hash = str(cfg.get("password_hash", "")).strip().lower()
+    if not salt_hex or not expected_hash:
+        return False
+
+    try:
+        salt_bytes = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+
+    computed_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt_bytes,
+        PBKDF2_ITERATIONS,
+    ).hex()
+
+    return hmac.compare_digest(computed_hash, expected_hash)
+
+
+def pantalla_login() -> bool:
+    if st.session_state.get("autenticado"):
+        return True
+
+    st.title("Iniciar sesión")
+    st.caption("Cruce de Libros (SII vs Sistema Contable)")
+
+    with st.form("form_login"):
+        usuario = st.text_input("Usuario")
+        password = st.text_input("Contraseña", type="password")
+        entrar = st.form_submit_button("Entrar")
+
+    if entrar:
+        if verificar_credenciales(usuario, password):
+            st.session_state["autenticado"] = True
+            st.session_state["usuario"] = usuario.strip()
+            st.rerun()
+        else:
+            st.error("Usuario o contraseña incorrectos.")
+
+    return False
+
+
+def limpiar_rut(rut):
+    if pd.isna(rut):
+        return ""
+    return str(rut).replace(".", "").replace(" ", "").strip().upper()
+
+
+def limpiar_folio(folio):
+    if pd.isna(folio):
+        return ""
+    texto = str(folio).strip()
+    if texto.endswith(".0"):
+        texto = texto[:-2]
+    return texto.lstrip("0")
+
+
+def _normalizar_texto(texto):
+    if pd.isna(texto):
+        return ""
+    t = (
+        str(texto)
+        .upper()
+        .replace(".", " ")
+        .replace("-", " ")
+        .replace("É", "E")
+        .replace("Ó", "O")
+        .strip()
+    )
+    return " ".join(t.split())
+
+
+def mapear_tipo_doc(texto):
+    t = _normalizar_texto(texto)
+    if not t:
+        return ""
+    if t in {"33", "34", "39", "41", "43", "46", "56", "61"}:
+        return t
+
+    if "BOLETA" in t:
+        if "41" in t or "EXENTA" in t:
+            return "41"
+        return "39"
+    if "61" in t or "CREDITO" in t or "NCE" in t or t.startswith("N C") or "NC " in t:
+        return "61"
+    if "56" in t or "DEBITO" in t or "NDE" in t or t.startswith("N D") or "ND " in t:
+        return "56"
+    if "43" in t or "LIQUIDACION" in t or "LIQ " in t:
+        return "43"
+    if "46" in t or ("COMPRA" in t and ("FACTURA" in t or "FACT" in t)):
+        return "46"
+    if "34" in t or "EXENTA" in t:
+        return "34"
+    if "33" in t or "ELEC" in t or "FACTURA" in t or "FACT" in t:
+        return "33"
+    return t
+
+
+def es_codigo_boleta(codigo: str) -> bool:
+    return str(codigo).strip() in {"39", "41"}
 
 
 def _es_encabezado_seccion_ventas(col0_norm: str) -> bool:
@@ -20,14 +160,109 @@ def _es_encabezado_seccion_ventas(col0_norm: str) -> bool:
         return False
     if col0_norm in ENCABEZADOS_SECCION_VENTAS:
         return True
-    prefijos = (
+    return col0_norm.startswith((
         "NOTA DE CREDITO",
         "NOTA DE DEBITO",
         "LIQUIDACION",
         "FACTURA",
         "BOLETA",
+    ))
+
+
+def leer_csv_sii(archivo_subido):
+    raw_bytes = archivo_subido.getvalue()
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            df = pd.read_csv(
+                io.BytesIO(raw_bytes),
+                sep=";",
+                encoding=encoding,
+                index_col=False,
+                dtype=str,
+            )
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        df = pd.read_csv(
+            io.BytesIO(raw_bytes),
+            sep=";",
+            encoding="latin-1",
+            errors="replace",
+            index_col=False,
+            dtype=str,
+        )
+
+    df.columns = [str(c).strip() for c in df.columns]
+    return df.loc[:, [c for c in df.columns if c and not c.startswith("Unnamed:")]]
+
+
+def leer_planilla_erp(archivo_subido):
+    nombre = (archivo_subido.name or "").lower()
+    data = io.BytesIO(archivo_subido.getvalue())
+    if nombre.endswith(".ods"):
+        return pd.read_excel(data, engine="odf", header=None)
+    return pd.read_excel(data, header=None)
+
+
+def _buscar_columna(df, candidatos):
+    mapa_lower = {c.lower(): c for c in df.columns}
+    for cand in candidatos:
+        if cand in df.columns:
+            return cand
+        if cand.lower() in mapa_lower:
+            return mapa_lower[cand.lower()]
+    return None
+
+
+def _a_numero_sii(serie):
+    limpia = (
+        serie.fillna("0")
+        .astype(str)
+        .str.replace(" ", "", regex=False)
+        .str.replace("-", "0", regex=False)
     )
-    return col0_norm.startswith(prefijos)
+    return pd.to_numeric(limpia, errors="coerce").fillna(0)
+
+
+def _a_numero_celda(valor) -> float:
+    if valor is None or pd.isna(valor):
+        return 0.0
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    texto = str(valor).strip().replace(" ", "")
+    if texto.startswith("(") and texto.endswith(")"):
+        texto = "-" + texto[1:-1]
+    texto = texto.replace(".", "").replace(",", ".") if "." in texto and "," in texto else texto.replace(",", ".")
+    if not texto or texto == "-":
+        return 0.0
+    num = pd.to_numeric(texto, errors="coerce")
+    return 0.0 if pd.isna(num) else float(num)
+
+
+def _parsear_erp_compras(df_xls_raw):
+    mask = pd.to_numeric(df_xls_raw[0], errors="coerce").notna()
+    df_docs = df_xls_raw[mask].copy()
+    cols = [
+        "Correlativo", "Folio_ERP", "Tipo_Doc_Texto", "Tipo_Doc_Limpio", "Fecha_ERP",
+        "RUT_ERP", "Contraparte_ERP", "Exento_ERP", "Neto_ERP", "IVA_ERP", "Total_ERP"
+    ]
+    if df_docs.empty:
+        return pd.DataFrame(columns=cols)
+    tipo_txt = df_docs[2].astype(str).str.strip()
+    return pd.DataFrame({
+        "Correlativo": df_docs[0],
+        "Folio_ERP": df_docs[1].apply(limpiar_folio),
+        "Tipo_Doc_Texto": tipo_txt,
+        "Tipo_Doc_Limpio": tipo_txt.apply(mapear_tipo_doc),
+        "Fecha_ERP": df_docs[3],
+        "RUT_ERP": df_docs[6].apply(limpiar_rut),
+        "Contraparte_ERP": df_docs[7],
+        "Exento_ERP": df_docs[8].apply(_a_numero_celda),
+        "Neto_ERP": df_docs[9].apply(_a_numero_celda),
+        "IVA_ERP": df_docs[10].apply(_a_numero_celda),
+        "Total_ERP": df_docs[21].apply(_a_numero_celda),
+    })
 
 
 def _parsear_erp_ventas(df_xls_raw):
@@ -55,12 +290,12 @@ def _parsear_erp_ventas(df_xls_raw):
         if not folio_str.isdigit():
             continue
 
-        tipo_mapeado = mapear_tipo_doc(seccion_actual)
+        tipo_texto = seccion_actual or "FACTURA ELECTRONICA DE VENTAS"
         filas.append({
             "Correlativo": "",
             "Folio_ERP": limpiar_folio(folio_str),
-            "Tipo_Doc_Texto": seccion_actual or "FACTURA ELECTRONICA DE VENTAS",
-            "Tipo_Doc_Limpio": tipo_mapeado,
+            "Tipo_Doc_Texto": tipo_texto,
+            "Tipo_Doc_Limpio": mapear_tipo_doc(tipo_texto),
             "Fecha_ERP": col0,
             "RUT_ERP": limpiar_rut(rut_raw),
             "Contraparte_ERP": row.get(6),
@@ -75,3 +310,29 @@ def _parsear_erp_ventas(df_xls_raw):
         "RUT_ERP", "Contraparte_ERP", "Exento_ERP", "Neto_ERP", "IVA_ERP", "Total_ERP"
     ]
     return pd.DataFrame(filas, columns=cols) if filas else pd.DataFrame(columns=cols)
+
+
+def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_liq=True):
+    df_sii = leer_csv_sii(sii_upload)
+
+    col_tipo = _buscar_columna(df_sii, ["Tipo Doc", "Tipo Documento", "Nro"])
+    col_folio = _buscar_columna(df_sii, ["Folio"])
+    col_fecha = _buscar_columna(df_sii, ["Fecha Docto", "Fecha Documento"])
+    col_rut_sii = _buscar_columna(
+        df_sii,
+        (
+            ["Rut cliente", "RUT Cliente", "RUT Contraparte", "RUT Proveedor", "Rut"]
+            if modo == "ventas"
+            else ["RUT Proveedor", "RUT Contraparte", "Rut cliente", "RUT Cliente", "Rut"]
+        ),
+    )
+    if not col_rut_sii or not col_folio or not col_tipo:
+        raise ValueError(f"Columnas insuficientes en SII: {list(df_sii.columns)}")
+
+    col_razon_sii = _buscar_columna(
+        df_sii, ["Razon Social", "Razón Social", "Nombre Cliente", "Cliente"]
+    )
+    col_exento = _buscar_columna(df_sii, ["Monto Exento"])
+    col_neto = _buscar_columna(df_sii, ["Monto Neto"])
+    col_iva_sii = _buscar_columna(df_sii, ["Monto IVA Recuperable", "Monto IVA"])
+    col_total_sii = _buscar_columna(df_sii, ["
