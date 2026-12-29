@@ -335,4 +335,182 @@ def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_li
     col_exento = _buscar_columna(df_sii, ["Monto Exento"])
     col_neto = _buscar_columna(df_sii, ["Monto Neto"])
     col_iva_sii = _buscar_columna(df_sii, ["Monto IVA Recuperable", "Monto IVA"])
-    col_total_sii = _buscar_columna(df_sii, ["
+    col_total_sii = _buscar_columna(df_sii, ["Monto total", "Monto Total"])
+
+    df_sii["RUT_Limpio"] = df_sii[col_rut_sii].apply(limpiar_rut)
+    df_sii["Folio_Limpio"] = df_sii[col_folio].apply(limpiar_folio)
+    df_sii["Tipo_Doc_Limpio"] = df_sii[col_tipo].apply(mapear_tipo_doc)
+
+    df_sii = df_sii[~df_sii["Tipo_Doc_Limpio"].apply(es_codigo_boleta)].copy()
+    df_sii["Llave"] = (
+        df_sii["RUT_Limpio"] + "_" + df_sii["Tipo_Doc_Limpio"] + "_" + df_sii["Folio_Limpio"]
+    )
+
+    df_sii["Exento_SII"] = _a_numero_sii(df_sii[col_exento]) if col_exento else 0.0
+    df_sii["Neto_SII"] = _a_numero_sii(df_sii[col_neto]) if col_neto else 0.0
+    df_sii["IVA_SII"] = _a_numero_sii(df_sii[col_iva_sii]) if col_iva_sii else 0.0
+    df_sii["Total_SII_Base"] = _a_numero_sii(df_sii[col_total_sii]) if col_total_sii else 0.0
+
+    comision_total = pd.Series(0.0, index=df_sii.index)
+    if modo == "ventas" and incluir_comision_liq:
+        for c_com in (
+            "Neto Comision Liquid. Factura",
+            "Exento Comision Liquid. Factura",
+            "IVA Comision Liquid. Factura",
+        ):
+            col_found = _buscar_columna(df_sii, [c_com])
+            if col_found:
+                comision_total += _a_numero_sii(df_sii[col_found])
+
+    es_liq_sii = df_sii["Tipo_Doc_Limpio"] == "43"
+    df_sii["Comision_Liq_SII"] = comision_total.where(es_liq_sii, 0.0)
+    df_sii["Total_SII"] = df_sii["Total_SII_Base"] + df_sii["Comision_Liq_SII"]
+
+    df_xls_raw = leer_planilla_erp(excel_upload)
+    df_erp = (
+        _parsear_erp_ventas(df_xls_raw)
+        if modo == "ventas"
+        else _parsear_erp_compras(df_xls_raw)
+    )
+    if df_erp.empty:
+        raise ValueError("No se detectaron filas de documentos en la planilla ERP.")
+
+    es_boleta_erp = df_erp["Tipo_Doc_Limpio"].apply(es_codigo_boleta)
+    boletas_df = df_erp[es_boleta_erp].copy()
+    df_erp_cruce = df_erp[~es_boleta_erp].copy()
+
+    df_erp_cruce["Llave"] = (
+        df_erp_cruce["RUT_ERP"]
+        + "_"
+        + df_erp_cruce["Tipo_Doc_Limpio"]
+        + "_"
+        + df_erp_cruce["Folio_ERP"]
+    )
+
+    cols_sii = ["Llave", "Tipo_Doc_Limpio", col_tipo, col_rut_sii]
+    if col_razon_sii:
+        cols_sii.append(col_razon_sii)
+    if col_fecha:
+        cols_sii.append(col_fecha)
+    cols_sii.extend([
+        col_folio, "Exento_SII", "Neto_SII", "IVA_SII",
+        "Comision_Liq_SII", "Total_SII_Base", "Total_SII",
+    ])
+    sii_corto = df_sii[cols_sii].rename(columns={"Tipo_Doc_Limpio": "Tipo_Doc_SII"})
+
+    cruce = pd.merge(
+        sii_corto,
+        df_erp_cruce[[
+            "Llave", "Tipo_Doc_Limpio", "Correlativo", "Tipo_Doc_Texto",
+            "RUT_ERP", "Contraparte_ERP", "Folio_ERP",
+            "Exento_ERP", "Neto_ERP", "IVA_ERP", "Total_ERP",
+        ]].rename(columns={"Tipo_Doc_Limpio": "Tipo_Doc_ERP"}),
+        on="Llave",
+        how="outer",
+        indicator=True,
+    )
+
+    cruce["Codigo_SII"] = cruce["Tipo_Doc_SII"].fillna(cruce["Tipo_Doc_ERP"]).fillna("")
+    cruce["Total_SII"] = cruce["Total_SII"].fillna(0)
+    cruce["Total_ERP"] = cruce["Total_ERP"].fillna(0)
+
+    es_nc = cruce["Codigo_SII"] == "61"
+    monto_sii_cmp = cruce["Total_SII"].where(~es_nc, cruce["Total_SII"].abs())
+    monto_erp_cmp = cruce["Total_ERP"].where(~es_nc, cruce["Total_ERP"].abs())
+    cruce["Diferencia_Total"] = monto_sii_cmp - monto_erp_cmp
+
+    def estado(row):
+        if row["_merge"] == "left_only":
+            return "FALTA EN SISTEMA CONTABLE (Solo en SII)"
+        if row["_merge"] == "right_only":
+            return "FALTA EN SII (Solo en Sistema Contable)"
+        if abs(row["Diferencia_Total"]) > 1:
+            return "DIFERENCIA EN MONTO"
+        return "OK - CUADRADO"
+
+    cruce["Estado_Cruce"] = cruce.apply(estado, axis=1)
+    detalle_df = cruce.drop(columns=["_merge", "Llave", "Tipo_Doc_SII", "Tipo_Doc_ERP"])
+    boletas_df = boletas_df.drop(columns=["Tipo_Doc_Limpio"], errors="ignore")
+    return detalle_df, boletas_df
+
+
+def generar_excel_multichoja(detalle_df, diferencias_df, boletas_df):
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        detalle_df.to_excel(writer, index=False, sheet_name="Detalle_General")
+        diferencias_df.to_excel(writer, index=False, sheet_name="Diferencias_y_Faltantes")
+        boletas_df.to_excel(writer, index=False, sheet_name="Boletas_ERP")
+    return buffer.getvalue()
+
+
+def main():
+    if not pantalla_login():
+        return
+
+    st.title("Cruce de Libros (SII vs Sistema Contable)")
+    modo_label = st.radio("Tipo de libro a cruzar", ["Compras", "Ventas"], horizontal=True)
+    modo = "ventas" if modo_label == "Ventas" else "compras"
+
+    incluir_comision_liq = True
+    if modo == "ventas":
+        incluir_comision_liq = st.checkbox(
+            "Sumar comisión de Liquidación-Factura (43) al Total SII para cuadrar con ERP",
+            value=True,
+        )
+
+    col1, col2 = st.columns(2)
+    sii_upload = col1.file_uploader(f"1. Subir CSV del SII ({modo_label})", type=["csv"])
+    excel_upload = col2.file_uploader(
+        f"2. Subir planilla ERP ({modo_label})", type=["xlsx", "xls", "ods"]
+    )
+
+    if sii_upload is None or excel_upload is None:
+        st.info("Selecciona el CSV del SII y la planilla del sistema contable.")
+        return
+
+    try:
+        cruce, boletas_df = ejecutar_cruce(
+            sii_upload, excel_upload, modo=modo, incluir_comision_liq=incluir_comision_liq
+        )
+    except Exception as exc:
+        st.error(f"No se pudo completar el cruce: {exc}")
+        st.code(traceback.format_exc())
+        return
+
+    diferencias = cruce[cruce["Estado_Cruce"] != "OK - CUADRADO"].copy()
+
+    st.subheader("Resumen")
+    c1, c2 = st.columns(2)
+    c1.dataframe(cruce["Estado_Cruce"].value_counts().rename("Cantidad"))
+    c2.metric("Boletas separadas a 3.ª hoja (ERP)", len(boletas_df))
+
+    tab1, tab2 = st.tabs(["Detalle del cruce", "Boletas (3.ª hoja)"])
+
+    with tab1:
+        estados_disponibles = ["Todos"] + sorted(cruce["Estado_Cruce"].unique().tolist())
+        filtro = st.selectbox("Filtrar por estado", estados_disponibles)
+        tabla_mostrada = (
+            cruce if filtro == "Todos" else cruce[cruce["Estado_Cruce"] == filtro]
+        )
+        st.dataframe(tabla_mostrada, use_container_width=True)
+
+    with tab2:
+        st.dataframe(boletas_df, use_container_width=True)
+
+    archivo_salida = (
+        ARCHIVO_SALIDA_VENTAS if modo == "ventas" else ARCHIVO_SALIDA_COMPRAS
+    )
+    st.download_button(
+        label="Descargar Excel (Detalle + Diferencias + Boletas)",
+        data=generar_excel_multichoja(cruce, diferencias, boletas_df),
+        file_name=archivo_salida,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        st.error(f"Error crítico: {exc}")
+        st.code(traceback.format_exc())
