@@ -1,20 +1,295 @@
-def _parsear_erp_honorarios(df_xls_raw):
-    seccion_actual = "BHE"
+import base64
+import hashlib
+import hmac
+import io
+import json
+import traceback
+import urllib.request
+import pandas as pd
+import streamlit as st
+
+st.set_page_config(page_title="Cruce Libros SII vs ERP", layout="wide")
+
+ARCHIVO_SALIDA_COMPRAS = "Cruce_Compras_Resultado.xlsx"
+ARCHIVO_SALIDA_VENTAS = "Cruce_Ventas_Resultado.xlsx"
+ARCHIVO_SALIDA_BOLETAS = "Cruce_Boletas_Honorarios_Resultado.xlsx"
+PBKDF2_ITERATIONS = 100_000
+
+ENCABEZADOS_SECCION_VENTAS = {
+    "FACTURA ELECTRONICA DE VENTAS",
+    "FACTURA NO AFECTA O EXENTA ELECTRONICA",
+    "FACTURA EXENTA ELECTRONICA DE VENTAS",
+    "LIQUIDACION FACTURA ELECTRONICA",
+    "LIQUIDACION FACTURA ELECTRONICA DE VENTAS",
+    "NOTA DE CREDITO ELECTRONICA",
+    "NOTA DE CREDITO ELECTRONICA DE VENTAS",
+    "NOTA DE DEBITO ELECTRONICA",
+    "NOTA DE DEBITO ELECTRONICA DE VENTAS",
+    "BOLETA ELECTRONICA",
+    "BOLETA ELECTRONICA DE VENTAS",
+    "BOLETA EXENTA ELECTRONICA",
+    "BOLETA EXENTA ELECTRONICA DE VENTAS",
+    "BOLETA DE HONORARIOS ELECTRONICA",
+}
+
+
+def _obtener_cfg_usuario(usuario: str):
+    try:
+        auth_cfg = st.secrets.get("auth")
+    except Exception:
+        return None
+    if auth_cfg is None or not hasattr(auth_cfg, "get"):
+        return None
+    users_cfg = auth_cfg.get("users")
+    if users_cfg is None or not hasattr(users_cfg, "get"):
+        return None
+    cfg = users_cfg.get(usuario)
+    return cfg if hasattr(cfg, "get") else None
+
+
+def verificar_credenciales(usuario: str, password: str) -> bool:
+    usuario = (usuario or "").strip()
+    if not usuario or not password:
+        return False
+
+    cfg = _obtener_cfg_usuario(usuario)
+    if cfg is None:
+        return False
+
+    salt_hex = str(cfg.get("salt", "")).strip()
+    expected_hash = str(cfg.get("password_hash", "")).strip().lower()
+    if not salt_hex or not expected_hash:
+        return False
+
+    try:
+        salt_bytes = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+
+    computed_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt_bytes,
+        PBKDF2_ITERATIONS,
+    ).hex()
+
+    return hmac.compare_digest(computed_hash, expected_hash)
+
+
+def pantalla_login() -> bool:
+    if st.session_state.get("autenticado"):
+        return True
+
+    st.title("Iniciar sesión")
+    st.caption("Cruce de Libros (SII vs Sistema Contable)")
+
+    with st.form("form_login"):
+        usuario = st.text_input("Usuario")
+        password = st.text_input("Contraseña", type="password")
+        entrar = st.form_submit_button("Entrar")
+
+    if entrar:
+        if verificar_credenciales(usuario, password):
+            st.session_state["autenticado"] = True
+            st.session_state["usuario"] = usuario.strip()
+            st.rerun()
+        else:
+            st.error("Usuario o contraseña incorrectos.")
+
+    return False
+
+
+def limpiar_rut(rut):
+    if pd.isna(rut):
+        return ""
+    return str(rut).replace(".", "").replace(" ", "").strip().upper()
+
+
+def limpiar_folio(folio):
+    if pd.isna(folio):
+        return ""
+    texto = str(folio).strip()
+    if texto.endswith(".0"):
+        texto = texto[:-2]
+    return texto.lstrip("0")
+
+
+def _normalizar_texto(texto):
+    if pd.isna(texto):
+        return ""
+    t = (
+        str(texto)
+        .upper()
+        .replace(".", " ")
+        .replace("-", " ")
+        .replace("É", "E")
+        .replace("Ó", "O")
+        .strip()
+    )
+    return " ".join(t.split())
+
+
+def mapear_tipo_doc(texto):
+    t = _normalizar_texto(texto)
+    if not t:
+        return ""
+    if t in {"33", "34", "39", "41", "43", "46", "56", "61"}:
+        return t
+
+    if "BOLETA" in t:
+        if "41" in t or "EXENTA" in t:
+            return "41"
+        return "39"
+    if "61" in t or "CREDITO" in t or "NCE" in t or t.startswith("N C") or "NC " in t:
+        return "61"
+    if "56" in t or "DEBITO" in t or "NDE" in t or t.startswith("N D") or "ND " in t:
+        return "56"
+    if "43" in t or "LIQUIDACION" in t or "LIQ " in t:
+        return "43"
+    if "46" in t or ("COMPRA" in t and ("FACTURA" in t or "FACT" in t)):
+        return "46"
+    if "34" in t or "EXENTA" in t:
+        return "34"
+    if "33" in t or "ELEC" in t or "FACTURA" in t or "FACT" in t:
+        return "33"
+    return t
+
+
+def es_codigo_boleta(codigo: str) -> bool:
+    return str(codigo).strip() in {"39", "41"}
+
+
+def _es_encabezado_seccion_ventas(col0_norm: str) -> bool:
+    if not col0_norm or col0_norm.startswith("SUBTOTAL") or col0_norm.startswith("TOTAL"):
+        return False
+    if col0_norm in ENCABEZADOS_SECCION_VENTAS:
+        return True
+    return col0_norm.startswith((
+        "NOTA DE CREDITO",
+        "NOTA DE DEBITO",
+        "LIQUIDACION",
+        "FACTURA",
+        "BOLETA",
+    ))
+
+
+def leer_csv_sii(archivo_subido):
+    raw_bytes = archivo_subido.getvalue()
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            df = pd.read_csv(
+                io.BytesIO(raw_bytes),
+                sep=";",
+                encoding=encoding,
+                index_col=False,
+                dtype=str,
+            )
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        df = pd.read_csv(
+            io.BytesIO(raw_bytes),
+            sep=";",
+            encoding="latin-1",
+            errors="replace",
+            index_col=False,
+            dtype=str,
+        )
+
+    df.columns = [str(c).strip() for c in df.columns]
+    return df.loc[:, [c for c in df.columns if c and not c.startswith("Unnamed:")]]
+
+
+def leer_planilla_erp(archivo_subido):
+    nombre = (archivo_subido.name or "").lower()
+    data = io.BytesIO(archivo_subido.getvalue())
+    if nombre.endswith(".ods"):
+        return pd.read_excel(data, engine="odf", header=None)
+    return pd.read_excel(data, header=None)
+
+
+def _buscar_columna(df, candidatos):
+    mapa_lower = {c.lower(): c for c in df.columns}
+    for cand in candidatos:
+        if cand in df.columns:
+            return cand
+        if cand.lower() in mapa_lower:
+            return mapa_lower[cand.lower()]
+    return None
+
+
+def _a_numero_sii(serie):
+    limpia = (
+        serie.fillna("0")
+        .astype(str)
+        .str.replace(" ", "", regex=False)
+        .str.replace("-", "0", regex=False)
+    )
+    return pd.to_numeric(limpia, errors="coerce").fillna(0)
+
+
+def _a_numero_celda(valor) -> float:
+    if valor is None or pd.isna(valor):
+        return 0.0
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    texto = str(valor).strip().replace(" ", "")
+    if texto.startswith("(") and texto.endswith(")"):
+        texto = "-" + texto[1:-1]
+    texto = (
+        texto.replace(".", "").replace(",", ".")
+        if "." in texto and "," in texto
+        else texto.replace(",", ".")
+    )
+    if not texto or texto == "-":
+        return 0.0
+    num = pd.to_numeric(texto, errors="coerce")
+    return 0.0 if pd.isna(num) else float(num)
+
+
+def _parsear_erp_compras(df_xls_raw):
+    mask = pd.to_numeric(df_xls_raw[0], errors="coerce").notna()
+    df_docs = df_xls_raw[mask].copy()
+    cols = [
+        "Correlativo", "Folio_ERP", "Tipo_Doc_Texto", "Tipo_Doc_Limpio", "Fecha_ERP",
+        "RUT_ERP", "Contraparte_ERP", "Exento_ERP", "Neto_ERP", "IVA_ERP", "Total_ERP"
+    ]
+    if df_docs.empty:
+        return pd.DataFrame(columns=cols)
+    tipo_txt = df_docs[2].astype(str).str.strip()
+    return pd.DataFrame({
+        "Correlativo": df_docs[0],
+        "Folio_ERP": df_docs[1].apply(limpiar_folio),
+        "Tipo_Doc_Texto": tipo_txt,
+        "Tipo_Doc_Limpio": tipo_txt.apply(mapear_tipo_doc),
+        "Fecha_ERP": df_docs[3],
+        "RUT_ERP": df_docs[6].apply(limpiar_rut),
+        "Contraparte_ERP": df_docs[7],
+        "Exento_ERP": df_docs[8].apply(_a_numero_celda),
+        "Neto_ERP": df_docs[9].apply(_a_numero_celda),
+        "IVA_ERP": df_docs[10].apply(_a_numero_celda),
+        "Total_ERP": df_docs[21].apply(_a_numero_celda),
+    })
+
+
+def _parsear_erp_ventas(df_xls_raw):
+    seccion_actual = ""
     filas = []
 
     for _, row in df_xls_raw.iterrows():
         col0 = "" if pd.isna(row.get(0)) else str(row.get(0)).strip()
         col0_norm = _normalizar_texto(col0)
 
-        if "SS TERCERO" in col0_norm or "SERVICIO" in col0_norm:
-            seccion_actual = "BTE"
-            continue
-        if "HONORARIO" in col0_norm and "SUBTOTAL" not in col0_norm:
-            seccion_actual = "BHE"
+        if _es_encabezado_seccion_ventas(col0_norm):
+            seccion_actual = col0
             continue
 
-        folio_raw = row.get(4)
-        rut_raw = row.get(6)
+        if col0_norm in {"SUBTOTALES", "TOTALES", "FECHA", ""}:
+            continue
+
+        folio_raw = row.get(1)
+        rut_raw = row.get(5)
         if pd.isna(folio_raw) or pd.isna(rut_raw):
             continue
         folio_str = str(folio_raw).strip()
@@ -23,185 +298,65 @@ def _parsear_erp_honorarios(df_xls_raw):
         if not folio_str.isdigit():
             continue
 
-        tipo_doc_norm = _normalizar_texto(row.get(5))
-        if "SS TERCERO" in tipo_doc_norm or "SERVICIO" in tipo_doc_norm:
-            categoria = "BTE"
-        elif "HONORARIO" in tipo_doc_norm:
-            categoria = "BHE"
-        else:
-            categoria = seccion_actual
-
+        tipo_texto = seccion_actual or "FACTURA ELECTRONICA DE VENTAS"
         filas.append({
-            "Categoria": categoria,
-            "Correlativo": "" if pd.isna(row.get(1)) else str(row.get(1)).strip(),
-            "Folio": limpiar_folio(folio_str),
-            "Fecha": col0,
-            "RUT": limpiar_rut(rut_raw),
-            "Nombre": "" if pd.isna(row.get(7)) else str(row.get(7)).strip(),
-            "Bruto_ERP": _a_numero_celda(row.get(8)),
-            "Retenido_ERP": _a_numero_celda(row.get(9)),
-            "Pagado_ERP": _a_numero_celda(row.get(12)),
+            "Correlativo": "",
+            "Folio_ERP": limpiar_folio(folio_str),
+            "Tipo_Doc_Texto": tipo_texto,
+            "Tipo_Doc_Limpio": mapear_tipo_doc(tipo_texto),
+            "Fecha_ERP": col0,
+            "RUT_ERP": limpiar_rut(rut_raw),
+            "Contraparte_ERP": row.get(6),
+            "Exento_ERP": _a_numero_celda(row.get(7)),
+            "Neto_ERP": _a_numero_celda(row.get(8)),
+            "IVA_ERP": _a_numero_celda(row.get(9)),
+            "Total_ERP": _a_numero_celda(row.get(20)),
         })
 
     cols = [
-        "Categoria", "Correlativo", "Folio", "Fecha", "RUT", "Nombre",
-        "Bruto_ERP", "Retenido_ERP", "Pagado_ERP"
+        "Correlativo", "Folio_ERP", "Tipo_Doc_Texto", "Tipo_Doc_Limpio", "Fecha_ERP",
+        "RUT_ERP", "Contraparte_ERP", "Exento_ERP", "Neto_ERP", "IVA_ERP", "Total_ERP"
     ]
     return pd.DataFrame(filas, columns=cols) if filas else pd.DataFrame(columns=cols)
 
 
-def _normalizar_tabla_sii_boletas(df_sii: pd.DataFrame) -> pd.DataFrame:
-    cols = ["Categoria", "Folio", "Fecha", "RUT", "Nombre", "Bruto", "Retenido", "Pagado"]
-    if df_sii is None or df_sii.empty:
-        return pd.DataFrame(columns=cols)
+def ejecutar_cruce(sii_upload, excel_upload, modo="compras", incluir_comision_liq=True):
+    df_sii = leer_csv_sii(sii_upload)
 
-    out = df_sii.copy()
-    for c in cols:
-        if c not in out.columns:
-            out[c] = ""
-
-    out["Categoria"] = (
-        out["Categoria"].fillna("BHE").astype(str).str.strip().str.upper()
+    col_tipo = _buscar_columna(df_sii, ["Tipo Doc", "Tipo Documento", "Nro"])
+    col_folio = _buscar_columna(df_sii, ["Folio"])
+    col_fecha = _buscar_columna(df_sii, ["Fecha Docto", "Fecha Documento"])
+    col_rut_sii = _buscar_columna(
+        df_sii,
+        (
+            ["Rut cliente", "RUT Cliente", "RUT Contraparte", "RUT Proveedor", "Rut"]
+            if modo == "ventas"
+            else ["RUT Proveedor", "RUT Contraparte", "Rut cliente", "RUT Cliente", "Rut"]
+        ),
     )
-    out.loc[out["Categoria"].str.contains("BTE|SERV|TERC", na=False), "Categoria"] = "BTE"
-    out.loc[out["Categoria"].str.contains("BHE|HON", na=False), "Categoria"] = "BHE"
+    if not col_rut_sii or not col_folio or not col_tipo:
+        raise ValueError(f"Columnas insuficientes en SII: {list(df_sii.columns)}")
 
-    out["Folio"] = out["Folio"].apply(limpiar_folio)
-    out["RUT"] = out["RUT"].apply(limpiar_rut)
-    out["Fecha"] = out["Fecha"].fillna("").astype(str).str.strip()
-    out["Nombre"] = out["Nombre"].fillna("").astype(str).str.strip()
-    for m in ("Bruto", "Retenido", "Pagado"):
-        out[m] = out[m].apply(_a_numero_celda)
+    col_razon_sii = _buscar_columna(
+        df_sii, ["Razon Social", "Razón Social", "Nombre Cliente", "Cliente"]
+    )
+    col_exento = _buscar_columna(df_sii, ["Monto Exento"])
+    col_neto = _buscar_columna(df_sii, ["Monto Neto"])
+    col_iva_sii = _buscar_columna(df_sii, ["Monto IVA Recuperable", "Monto IVA"])
+    col_total_sii = _buscar_columna(df_sii, ["Monto total", "Monto Total"])
 
-    return out[cols]
+    df_sii["RUT_Limpio"] = df_sii[col_rut_sii].apply(limpiar_rut)
+    df_sii["Folio_Limpio"] = df_sii[col_folio].apply(limpiar_folio)
+    df_sii["Tipo_Doc_Limpio"] = df_sii[col_tipo].apply(mapear_tipo_doc)
 
-
-def _cruzar_boletas_honorarios(df_sii_img: pd.DataFrame, df_erp: pd.DataFrame) -> pd.DataFrame:
-    sii = _normalizar_tabla_sii_boletas(df_sii_img)
-    sii["Llave"] = sii["Categoria"] + "_" + sii["RUT"] + "_" + sii["Folio"]
-
-    erp = df_erp.copy()
-    if erp.empty:
-        erp = pd.DataFrame(columns=[
-            "Categoria", "Correlativo", "Folio", "Fecha", "RUT", "Nombre",
-            "Bruto_ERP", "Retenido_ERP", "Pagado_ERP", "Llave"
-        ])
-    else:
-        erp["Categoria"] = erp["Categoria"].fillna("BHE").astype(str).str.strip().str.upper()
-        erp["Folio"] = erp["Folio"].apply(limpiar_folio)
-        erp["RUT"] = erp["RUT"].apply(limpiar_rut)
-        for m in ("Bruto_ERP", "Retenido_ERP", "Pagado_ERP"):
-            erp[m] = erp[m].apply(_a_numero_celda)
-        erp["Llave"] = erp["Categoria"] + "_" + erp["RUT"] + "_" + erp["Folio"]
-
-    cruce = pd.merge(
-        sii.rename(columns={
-            "Categoria": "Categoria_SII",
-            "Folio": "Folio_SII",
-            "Fecha": "Fecha_SII",
-            "RUT": "RUT_SII",
-            "Nombre": "Nombre_SII",
-            "Bruto": "Bruto_SII",
-            "Retenido": "Retenido_SII",
-            "Pagado": "Pagado_SII",
-        }),
-        erp.rename(columns={
-            "Categoria": "Categoria_ERP",
-            "Folio": "Folio_ERP",
-            "Fecha": "Fecha_ERP",
-            "RUT": "RUT_ERP",
-            "Nombre": "Nombre_ERP",
-        }),
-        on="Llave",
-        how="outer",
-        indicator=True,
+    df_sii = df_sii[~df_sii["Tipo_Doc_Limpio"].apply(es_codigo_boleta)].copy()
+    df_sii["Llave"] = (
+        df_sii["RUT_Limpio"] + "_" + df_sii["Tipo_Doc_Limpio"] + "_" + df_sii["Folio_Limpio"]
     )
 
-    cruce["Categoria"] = cruce["Categoria_SII"].fillna(cruce["Categoria_ERP"]).fillna("")
-    cruce["Bruto_SII"] = cruce["Bruto_SII"].fillna(0.0)
-    cruce["Bruto_ERP"] = cruce["Bruto_ERP"].fillna(0.0)
-    cruce["Diferencia_Bruto"] = cruce["Bruto_SII"] - cruce["Bruto_ERP"]
+    df_sii["Exento_SII"] = _a_numero_sii(df_sii[col_exento]) if col_exento else 0.0
+    df_sii["Neto_SII"] = _a_numero_sii(df_sii[col_neto]) if col_neto else 0.0
+    df_sii["IVA_SII"] = _a_numero_sii(df_sii[col_iva_sii]) if col_iva_sii else 0.0
+    df_sii["Total_SII_Base"] = _a_numero_sii(df_sii[col_total_sii]) if col_total_sii else 0.0
 
-    def estado(row):
-        if row["_merge"] == "left_only":
-            return "FALTA EN SISTEMA CONTABLE (Solo en Foto SII)"
-        if row["_merge"] == "right_only":
-            return "FALTA EN SII (Solo en Excel ERP)"
-        if abs(row["Diferencia_Bruto"]) > 1:
-            return "DIFERENCIA EN MONTO"
-        return "OK - CUADRADO"
-
-    cruce["Estado_Cruce"] = cruce.apply(estado, axis=1)
-    return cruce.drop(columns=["_merge", "Llave"])
-
-
-def generar_excel_boletas(cruce_df: pd.DataFrame, sii_df: pd.DataFrame, erp_df: pd.DataFrame) -> bytes:
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        cruce_df.to_excel(writer, index=False, sheet_name="Cruce_Boletas")
-        cruce_df[cruce_df["Categoria"] == "BHE"].to_excel(writer, index=False, sheet_name="Cruce_BHE")
-        cruce_df[cruce_df["Categoria"] == "BTE"].to_excel(writer, index=False, sheet_name="Cruce_BTE")
-        sii_df.to_excel(writer, index=False, sheet_name="SII_Fotos_BHE_BTE")
-        erp_df.to_excel(writer, index=False, sheet_name="ERP_Honorarios")
-    return buffer.getvalue()
-
-
-def seccion_boletas_honorarios():
-    st.subheader("Cruce de Boletas (Honorarios BHE + Servicios BTE)")
-    st.caption(
-        "Sube las 2 capturas del SII (Honorarios recibidos y Servicios/BTE emitidos) "
-        "junto con el Excel del sistema contable."
-    )
-
-    c1, c2, c3 = st.columns(3)
-    foto_bhe = c1.file_uploader("1. Foto SII — Honorarios (BHE)", type=["png", "jpg", "jpeg", "webp"])
-    foto_bte = c2.file_uploader("2. Foto SII — Servicios (BTE)", type=["png", "jpg", "jpeg", "webp"])
-    excel_hon = c3.file_uploader("3. Excel sistema contable", type=["xlsx", "xls", "ods"])
-
-    if excel_hon is None:
-        st.info("Sube el Excel de honorarios para comenzar.")
-        return
-
-    df_erp = _parsear_erp_honorarios(leer_planilla_erp(excel_hon))
-
-    filas_fotos = []
-    for upload, cat in ((foto_bhe, "BHE"), (foto_bte, "BTE")):
-        if upload is not None:
-            st.image(upload, caption=f"Foto {cat}: {upload.name}", width=420)
-            try:
-                filas_fotos.extend(_extraer_boletas_con_gemini(upload, cat))
-            except Exception as exc:
-                st.warning(f"No se pudo leer automáticamente {cat} ({exc}). Puedes cargar/editar abajo.")
-
-    cols_sii = ["Categoria", "Folio", "Fecha", "RUT", "Nombre", "Bruto", "Retenido", "Pagado"]
-    df_sii_base = (
-        pd.DataFrame(filas_fotos, columns=cols_sii)
-        if filas_fotos
-        else pd.DataFrame(columns=cols_sii)
-    )
-
-    st.markdown("**Detalle SII extraído de las fotos (editable antes de cruzar):**")
-    df_sii_edit = st.data_editor(df_sii_base, num_rows="dynamic", use_container_width=True)
-
-    cruce_df = _cruzar_boletas_honorarios(df_sii_edit, df_erp)
-
-    st.subheader("Resumen cruce boletas")
-    m1, m2, m3 = st.columns(3)
-    m1.metric("BHE (SII vs ERP)", f"{cruce_df[cruce_df['Categoria']=='BHE']['Bruto_SII'].sum():,.0f} vs {cruce_df[cruce_df['Categoria']=='BHE']['Bruto_ERP'].sum():,.0f}")
-    m2.metric("BTE (SII vs ERP)", f"{cruce_df[cruce_df['Categoria']=='BTE']['Bruto_SII'].sum():,.0f} vs {cruce_df[cruce_df['Categoria']=='BTE']['Bruto_ERP'].sum():,.0f}")
-    m3.dataframe(cruce_df["Estado_Cruce"].value_counts().rename("Cantidad"))
-
-    t_all, t_bhe, t_bte = st.tabs(["Todo", "BHE (Honorarios)", "BTE (Servicios)"])
-    with t_all:
-        st.dataframe(cruce_df, use_container_width=True)
-    with t_bhe:
-        st.dataframe(cruce_df[cruce_df["Categoria"] == "BHE"], use_container_width=True)
-    with t_bte:
-        st.dataframe(cruce_df[cruce_df["Categoria"] == "BTE"], use_container_width=True)
-
-    st.download_button(
-        label="Descargar Excel Cruce Boletas",
-        data=generar_excel_boletas(cruce_df, _normalizar_tabla_sii_boletas(df_sii_edit), df_erp),
-        file_name=ARCHIVO_SALIDA_BOLETAS,
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
+    comision_total = pd.Series(0.0, index=df_s
