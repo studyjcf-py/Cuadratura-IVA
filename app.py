@@ -451,14 +451,14 @@ def generar_excel_multichoja(detalle_df, diferencias_df, boletas_df):
     return buffer.getvalue()
 
 
-def _extraer_boletas_con_gemini(imagen_upload, categoria_esperada: str) -> list:
+def _extraer_boletas_con_gemini(imagen_upload, categoria_esperada: str) -> tuple[list, str]:
     api_key = ""
     try:
         api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
     except Exception:
         api_key = ""
     if not api_key:
-        return []
+        return [], "Falta GEMINI_API_KEY en Secrets."
 
     mime = imagen_upload.type or "image/png"
     b64 = base64.b64encode(imagen_upload.getvalue()).decode("ascii")
@@ -490,8 +490,11 @@ def _extraer_boletas_con_gemini(imagen_upload, categoria_esperada: str) -> list:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return [], f"Error llamando a Gemini ({categoria_esperada}): {exc}"
 
     texto = (
         data.get("candidates", [{}])[0]
@@ -502,7 +505,11 @@ def _extraer_boletas_con_gemini(imagen_upload, categoria_esperada: str) -> list:
     if texto.startswith("```"):
         texto = texto.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
 
-    filas = json.loads(texto)
+    try:
+        filas = json.loads(texto)
+    except Exception as exc:
+        return [], f"Respuesta JSON inválida en {categoria_esperada}: {exc}"
+
     resultado = []
     for f in filas:
         resultado.append({
@@ -515,7 +522,7 @@ def _extraer_boletas_con_gemini(imagen_upload, categoria_esperada: str) -> list:
             "Retenido": _a_numero_celda(f.get("retenido", 0)),
             "Pagado": _a_numero_celda(f.get("pagado", 0)),
         })
-    return resultado
+    return resultado, ""
 
 
 def _parsear_erp_honorarios(df_xls_raw):
@@ -560,7 +567,7 @@ def _parsear_erp_honorarios(df_xls_raw):
             "Nombre": "" if pd.isna(row.get(7)) else str(row.get(7)).strip(),
             "Bruto_ERP": _a_numero_celda(row.get(8)),
             "Retenido_ERP": _a_numero_celda(row.get(9)),
-            "Pagado_ERP": _a_numero_celda(row.get(12)),
+            "Pagado_ERP": _a_numero_celda(row.get(11)),
         })
 
     cols = [
@@ -700,10 +707,10 @@ def seccion_boletas_honorarios():
     for upload, cat in ((foto_bhe, "BHE"), (foto_bte, "BTE")):
         if upload is not None:
             st.image(upload, caption=f"Foto {cat}: {upload.name}", width=420)
-            try:
-                filas_fotos.extend(_extraer_boletas_con_gemini(upload, cat))
-            except Exception as exc:
-                st.warning(f"No se pudo leer automáticamente {cat} ({exc}). Puedes cargar/editar abajo.")
+            filas, aviso = _extraer_boletas_con_gemini(upload, cat)
+            filas_fotos.extend(filas)
+            if aviso:
+                st.warning(aviso)
 
     cols_sii = ["Categoria", "Folio", "Fecha", "RUT", "Nombre", "Bruto", "Retenido", "Pagado"]
     df_sii_base = (
