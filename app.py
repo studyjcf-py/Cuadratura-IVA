@@ -1,7 +1,9 @@
 import hashlib
 import hmac
 import io
+import json
 import traceback
+import urllib.request
 import pandas as pd
 import streamlit as st
 
@@ -9,6 +11,7 @@ st.set_page_config(page_title="Cruce Libros SII vs ERP", layout="wide")
 
 ARCHIVO_SALIDA_COMPRAS = "Cruce_Compras_Resultado.xlsx"
 ARCHIVO_SALIDA_VENTAS = "Cruce_Ventas_Resultado.xlsx"
+ARCHIVO_SALIDA_BOLETAS = "Cruce_Boletas_Honorarios_Resultado.xlsx"
 PBKDF2_ITERATIONS = 100_000
 
 ENCABEZADOS_SECCION_VENTAS = {
@@ -233,7 +236,11 @@ def _a_numero_celda(valor) -> float:
     texto = str(valor).strip().replace(" ", "")
     if texto.startswith("(") and texto.endswith(")"):
         texto = "-" + texto[1:-1]
-    texto = texto.replace(".", "").replace(",", ".") if "." in texto and "," in texto else texto.replace(",", ".")
+    texto = (
+        texto.replace(".", "").replace(",", ".")
+        if "." in texto and "," in texto
+        else texto.replace(",", ".")
+    )
     if not texto or texto == "-":
         return 0.0
     num = pd.to_numeric(texto, errors="coerce")
@@ -443,12 +450,229 @@ def generar_excel_multichoja(detalle_df, diferencias_df, boletas_df):
     return buffer.getvalue()
 
 
+# ---------------- MÓDULO NUEVO: BOLETAS / HONORARIOS (2 FOTOS SII + EXCEL) ----------------
+
+def _extraer_boletas_con_gemini(imagen_upload, categoria_esperada: str) -> list:
+    api_key = ""
+    try:
+        api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    except Exception:
+        api_key = ""
+    if not api_key:
+        return []
+
+    mime = imagen_upload.type or "image/png"
+    import base64
+    b64 = base64.b64encode(imagen_upload.getvalue()).decode("ascii")
+
+    prompt = (
+        f"Extrae solo las boletas VIGENTES (ignora ANUL) de esta captura del SII ({categoria_esperada}). "
+        "Responde ÚNICAMENTE un JSON array con objetos que tengan las claves: "
+        "folio, fecha, rut, nombre, bruto, retenido, pagado. "
+        "Los montos deben ser enteros sin puntos."
+    )
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": mime, "data": b64}},
+            ]
+        }]
+    }
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={api_key}"
+    )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    texto = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+    ).strip()
+    if texto.startswith("```"):
+        texto = texto.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+    filas = json.loads(texto)
+    resultado = []
+    for f in filas:
+        resultado.append({
+            "Categoria": categoria_esperada,
+            "Folio": limpiar_folio(f.get("folio", "")),
+            "Fecha": str(f.get("fecha", "")).strip(),
+            "RUT": limpiar_rut(f.get("rut", "")),
+            "Nombre": str(f.get("nombre", "")).strip(),
+            "Bruto": _a_numero_celda(f.get("bruto", 0)),
+            "Retenido": _a_numero_celda(f.get("retenido", 0)),
+            "Pagado": _a_numero_celda(f.get("pagado", 0)),
+        })
+    return resultado
+
+
+def _parsear_erp_honorarios(df_xls_raw):
+    seccion_actual = ""
+    filas = []
+
+    for _, row in df_xls_raw.iterrows():
+        col0 = "" if pd.isna(row.get(0)) else str(row.get(0)).strip()
+        col0_norm = _normalizar_texto(col0)
+
+        if col0_norm in {"BOL ELEC HONORARIOS", "BOLETA DE SS TERCERO ELECTRONICA"}:
+            seccion_actual = col0_norm
+            continue
+
+        folio_raw = row.get(4)
+        rut_raw = row.get(6)
+        if pd.isna(folio_raw) or pd.isna(rut_raw):
+            continue
+        folio_str = str(folio_raw).strip()
+        if folio_str.endswith(".0"):
+            folio_str = folio_str[:-2]
+        if not folio_str.isdigit():
+            continue
+
+        tipo_doc_cell = _normalizar_texto(row.get(5) or seccion_actual)
+        categoria = "BTE" if ("SS TERCERO" in tipo_doc_cell or "SERVICIO" in tipo_doc_cell) else "BHE"
+
+        filas.append({
+            "Categoria": categoria,
+            "Correlativo": str(row.get(1) or "").strip(),
+            "Folio": limpiar_folio(folio_str),
+            "Fecha": col0,
+            "RUT": limpiar_rut(rut_raw),
+            "Nombre": str(row.get(7) or "").strip(),
+            "Bruto_ERP": _a_numero_celda(row.get(8)),
+            "Retenido_ERP": _a_numero_celda(row.get(9)),
+            "Pagado_ERP": _a_numero_celda(row.get(12)),
+        })
+
+    cols = [
+        "Categoria", "Correlativo", "Folio", "Fecha", "RUT", "Nombre",
+        "Bruto_ERP", "Retenido_ERP", "Pagado_ERP"
+    ]
+    return pd.DataFrame(filas, columns=cols) if filas else pd.DataFrame(columns=cols)
+
+
+def _cruzar_boletas_honorarios(df_sii_img: pd.DataFrame, df_erp: pd.DataFrame) -> pd.DataFrame:
+    sii = df_sii_img.copy()
+    sii["Folio"] = sii["Folio"].apply(limpiar_folio)
+    sii["RUT"] = sii["RUT"].apply(limpiar_rut)
+    sii["Categoria"] = sii["Categoria"].astype(str).str.strip().str.upper()
+    sii["Llave"] = sii["Categoria"] + "_" + sii["RUT"] + "_" + sii["Folio"]
+
+    erp = df_erp.copy()
+    erp["Folio"] = erp["Folio"].apply(limpiar_folio)
+    erp["RUT"] = erp["RUT"].apply(limpiar_rut)
+    erp["Categoria"] = erp["Categoria"].astype(str).str.strip().str.upper()
+    erp["Llave"] = erp["Categoria"] + "_" + erp["RUT"] + "_" + erp["Folio"]
+
+    cruce = pd.merge(
+        sii.rename(columns={"Bruto": "Bruto_SII", "Retenido": "Retenido_SII", "Pagado": "Pagado_SII"}),
+        erp.rename(columns={"Fecha": "Fecha_ERP", "Nombre": "Nombre_ERP"}),
+        on="Llave",
+        how="outer",
+        suffixes=("_SII", "_ERP"),
+        indicator=True,
+    )
+    cruce["Bruto_SII"] = cruce["Bruto_SII"].fillna(0)
+    cruce["Bruto_ERP"] = cruce["Bruto_ERP"].fillna(0)
+    cruce["Diferencia_Bruto"] = cruce["Bruto_SII"] - cruce["Bruto_ERP"]
+
+    def estado(row):
+        if row["_merge"] == "left_only":
+            return "FALTA EN SISTEMA CONTABLE (Solo en Foto SII)"
+        if row["_merge"] == "right_only":
+            return "FALTA EN SII (Solo en Excel ERP)"
+        if abs(row["Diferencia_Bruto"]) > 1:
+            return "DIFERENCIA EN MONTO"
+        return "OK - CUADRADO"
+
+    cruce["Estado_Cruce"] = cruce.apply(estado, axis=1)
+    return cruce.drop(columns=["_merge", "Llave"])
+
+
+def generar_excel_boletas(cruce_df: pd.DataFrame, sii_df: pd.DataFrame, erp_df: pd.DataFrame) -> bytes:
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        cruce_df.to_excel(writer, index=False, sheet_name="Cruce_Boletas")
+        sii_df.to_excel(writer, index=False, sheet_name="SII_Fotos_BHE_BTE")
+        erp_df.to_excel(writer, index=False, sheet_name="ERP_Honorarios")
+    return buffer.getvalue()
+
+
+def seccion_boletas_honorarios():
+    st.subheader("Cruce de Boletas (Honorarios BHE + Servicios BTE)")
+    st.caption(
+        "Sube las 2 capturas del SII (Honorarios recibidos y Servicios/BTE emitidos) "
+        "junto con el Excel del sistema contable."
+    )
+
+    c1, c2, c3 = st.columns(3)
+    foto_bhe = c1.file_uploader("1. Foto SII — Honorarios (BHE)", type=["png", "jpg", "jpeg", "webp"])
+    foto_bte = c2.file_uploader("2. Foto SII — Servicios (BTE)", type=["png", "jpg", "jpeg", "webp"])
+    excel_hon = c3.file_uploader("3. Excel sistema contable", type=["xlsx", "xls", "ods"])
+
+    if excel_hon is None:
+        st.info("Sube el Excel de honorarios para comenzar.")
+        return
+
+    df_erp = _parsear_erp_honorarios(leer_planilla_erp(excel_hon))
+
+    filas_fotos = []
+    for upload, cat in ((foto_bhe, "BHE"), (foto_bte, "BTE")):
+        if upload is not None:
+            st.image(upload, caption=f"Foto {cat}: {upload.name}", width=420)
+            try:
+                filas_fotos.extend(_extraer_boletas_con_gemini(upload, cat))
+            except Exception as exc:
+                st.warning(f"No se pudo leer automáticamente {cat} ({exc}). Puedes cargar/editar abajo.")
+
+    cols_sii = ["Categoria", "Folio", "Fecha", "RUT", "Nombre", "Bruto", "Retenido", "Pagado"]
+    df_sii_base = (
+        pd.DataFrame(filas_fotos, columns=cols_sii)
+        if filas_fotos
+        else pd.DataFrame(columns=cols_sii)
+    )
+
+    st.markdown("**Detalle SII extraído de las fotos (editable antes de cruzar):**")
+    df_sii_edit = st.data_editor(df_sii_base, num_rows="dynamic", use_container_width=True)
+
+    cruce_df = _cruzar_boletas_honorarios(df_sii_edit, df_erp)
+    st.subheader("Resumen cruce boletas")
+    st.dataframe(cruce_df["Estado_Cruce"].value_counts().rename("Cantidad"))
+    st.dataframe(cruce_df, use_container_width=True)
+
+    st.download_button(
+        label="Descargar Excel Cruce Boletas",
+        data=generar_excel_boletas(cruce_df, df_sii_edit, df_erp),
+        file_name=ARCHIVO_SALIDA_BOLETAS,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
 def main():
     if not pantalla_login():
         return
 
     st.title("Cruce de Libros (SII vs Sistema Contable)")
-    modo_label = st.radio("Tipo de libro a cruzar", ["Compras", "Ventas"], horizontal=True)
+    modo_label = st.radio(
+        "Tipo de libro a cruzar",
+        ["Compras", "Ventas", "Boletas / Honorarios"],
+        horizontal=True,
+    )
+
+    if modo_label == "Boletas / Honorarios":
+        seccion_boletas_honorarios()
+        return
+
     modo = "ventas" if modo_label == "Ventas" else "compras"
 
     incluir_comision_liq = True
