@@ -87,15 +87,46 @@ def limpiar_folio(folio):
 
 
 def mapear_tipo_doc(texto):
-    t = str(texto).upper().replace(".", " ").strip()
-    if "EXENTA" in t:
-        return "34"
-    if "ELEC" in t or "FACTURA" in t or "COMPRA" in t:
-        return "33"
-    if "CREDITO" in t or "CRÉDITO" in t or "NCE" in t:
+    """
+    Mapea los textos del ERP y del RCV del SII a los códigos numéricos SII:
+    - 33: Factura Electrónica
+    - 34: Factura no Afecta o Exenta Electrónica
+    - 43: Liquidación-Factura Electrónica
+    - 46: Factura de Compra Electrónica
+    - 56: Nota de Débito Electrónica
+    - 61: Nota de Crédito Electrónica
+    """
+    if pd.isna(texto):
+        return ""
+    t = (
+        str(texto)
+        .upper()
+        .replace(".", " ")
+        .replace("-", " ")
+        .replace("É", "E")
+        .replace("Ó", "O")
+        .strip()
+    )
+    # Normalizar múltiples espacios a uno solo
+    t = " ".join(t.split())
+
+    # Si ya viene como código numérico exacto
+    if t in {"33", "34", "43", "46", "56", "61"}:
+        return t
+
+    # Evaluar primero los tipos más específicos para evitar falsos positivos con "FACTURA" o "ELEC"
+    if "43" in t or "LIQUIDACION" in t or "LIQ " in t:
+        return "43"
+    if "46" in t or ("COMPRA" in t and ("FACTURA" in t or "FACT" in t)):
+        return "46"
+    if "61" in t or "CREDITO" in t or "NCE" in t or t.startswith("N C"):
         return "61"
-    if "DEBITO" in t or "DÉBITO" in t or "NDE" in t:
+    if "56" in t or "DEBITO" in t or "NDE" in t or t.startswith("N D"):
         return "56"
+    if "34" in t or "EXENTA" in t:
+        return "34"
+    if "33" in t or "ELEC" in t or "FACTURA" in t or "FACT" in t:
+        return "33"
     return t
 
 
@@ -140,6 +171,7 @@ def ejecutar_cruce(sii_upload, excel_upload):
             df_sii[col] = pd.to_numeric(df_sii[col], errors="coerce").fillna(0)
 
     df_xls_raw = pd.read_excel(io.BytesIO(excel_upload.getvalue()), header=None)
+    # Filtrar solo filas de encabezado de documento (columna 0 numérica = Correlativo)
     df_xls_raw = df_xls_raw[
         pd.to_numeric(df_xls_raw[0], errors="coerce").notna()
     ].copy()
@@ -168,6 +200,7 @@ def ejecutar_cruce(sii_upload, excel_upload):
 
     sii_corto = df_sii[[
         "Llave",
+        "Tipo_Doc_Limpio",
         "Tipo Doc",
         "RUT Proveedor",
         "Razon Social",
@@ -177,12 +210,13 @@ def ejecutar_cruce(sii_upload, excel_upload):
         "Monto Neto",
         "Monto IVA Recuperable",
         "Monto Total",
-    ]]
+    ]].rename(columns={"Tipo_Doc_Limpio": "Tipo_Doc_SII"})
 
     cruce = pd.merge(
         sii_corto,
         df_erp[[
             "Llave",
+            "Tipo_Doc_Limpio",
             "Correlativo",
             "Tipo_Doc_Texto",
             "RUT_ERP",
@@ -192,15 +226,25 @@ def ejecutar_cruce(sii_upload, excel_upload):
             "Neto_ERP",
             "IVA_ERP",
             "Total_ERP",
-        ]],
+        ]].rename(columns={"Tipo_Doc_Limpio": "Tipo_Doc_ERP"}),
         on="Llave",
         how="outer",
         indicator=True,
     )
 
+    cruce["Codigo_SII"] = (
+        cruce["Tipo_Doc_SII"].fillna(cruce["Tipo_Doc_ERP"]).fillna("")
+    )
     cruce["Monto Total"] = cruce["Monto Total"].fillna(0)
     cruce["Total_ERP"] = cruce["Total_ERP"].fillna(0)
-    cruce["Diferencia_Total"] = cruce["Monto Total"] - cruce["Total_ERP"]
+
+    # En el SII (RCV) las Notas de Crédito (61) vienen con valor positivo,
+    # mientras que en el ERP vienen negativas. Se comparan en valor absoluto para cuadrar.
+    es_nc = cruce["Codigo_SII"] == "61"
+    monto_sii_comparar = cruce["Monto Total"].where(~es_nc, cruce["Monto Total"].abs())
+    monto_erp_comparar = cruce["Total_ERP"].where(~es_nc, cruce["Total_ERP"].abs())
+
+    cruce["Diferencia_Total"] = monto_sii_comparar - monto_erp_comparar
 
     def estado(row):
         if row["_merge"] == "left_only":
@@ -212,7 +256,7 @@ def ejecutar_cruce(sii_upload, excel_upload):
         return "OK - CUADRADO"
 
     cruce["Estado_Cruce"] = cruce.apply(estado, axis=1)
-    return cruce.drop(columns=["_merge", "Llave"])
+    return cruce.drop(columns=["_merge", "Llave", "Tipo_Doc_SII", "Tipo_Doc_ERP"])
 
 
 def generar_excel_multichoja(detalle_df, diferencias_df):
@@ -235,7 +279,7 @@ def main():
     st.caption("Sube ambos archivos desde cualquier carpeta de tu equipo.")
 
     col1, col2 = st.columns(2)
-    sii_upload = col1.file_uploader("1. Subir CSV del SII", type=["csv"])
+    sii_upload = col1.file_uploader("1. Subir CSV del SII (RCV)", type=["csv"])
     excel_upload = col2.file_uploader(
         "2. Subir Excel del sistema contable", type=["xlsx", "xls"]
     )
